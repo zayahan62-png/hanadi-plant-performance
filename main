@@ -1,0 +1,1365 @@
+#!/usr/bin/env python3
+"""
+Hanadi Plant Performance System
+A comprehensive Streamlit application for monitoring plant performance,
+OEE tracking, downtime analysis, and multi-user data entry.
+
+Main entry point for the application.
+"""
+
+import streamlit as st
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+from datetime import datetime, timedelta, date
+import numpy as np
+import sqlite3
+import os
+import hashlib
+from werkzeug.security import generate_password_hash, check_password_hash
+import pytz
+import time
+from functools import lru_cache
+import logging
+from typing import Optional, Tuple, List, Dict
+import json
+
+# ------------------------------------------------------------
+# CONFIGURATION AND CONSTANTS
+# ------------------------------------------------------------
+class Config:
+    DB_PATH = "hanadi.db"
+    GLOBAL_PASSWORD = "418222"  # Should be moved to environment variable
+    SESSION_TIMEOUT = 3600  # 1 hour in seconds
+    DATE_FORMAT = "%Y-%m-%d"
+    MAX_LOGIN_ATTEMPTS = 5
+    LOCKOUT_TIME = 900  # 15 minutes
+    
+    # KPI Targets (configurable)
+    DEFAULT_TARGETS = {
+        'availability': 0.90,
+        'performance': 0.94,
+        'quality': 0.99,
+        'oee': 0.85
+    }
+    
+    # Downtime categories
+    DT_CATEGORIES = {
+        'tech_dt': 'Technical',
+        'operational_dt': 'Operational',
+        'utility_dt': 'Utility',
+        'other_dt': 'Other'
+    }
+
+# ------------------------------------------------------------
+# LOGGING SETUP
+# ------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('hanadi.log'),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
+
+# ------------------------------------------------------------
+# DATABASE MANAGER CLASS
+# ------------------------------------------------------------
+class DatabaseManager:
+    """Enhanced database manager with connection pooling and error handling"""
+    
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        self._init_database()
+    
+    def get_connection(self):
+        """Get database connection with row factory"""
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+    
+    def _init_database(self):
+        """Initialize database with all tables"""
+        try:
+            with self.get_connection() as conn:
+                c = conn.cursor()
+                
+                # Plants table
+                c.execute('''
+                    CREATE TABLE IF NOT EXISTS plants (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT UNIQUE NOT NULL,
+                        password_hash TEXT NOT NULL,
+                        is_active BOOLEAN DEFAULT 1,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        last_login TIMESTAMP,
+                        modified_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                ''')
+                
+                # Daily production data
+                c.execute('''
+                    CREATE TABLE IF NOT EXISTS daily_data (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        plant_id INTEGER NOT NULL,
+                        date DATE NOT NULL,
+                        output INTEGER DEFAULT 0,
+                        good INTEGER DEFAULT 0,
+                        defective INTEGER DEFAULT 0,
+                        actual_hr REAL DEFAULT 0,
+                        planned_hr REAL DEFAULT 0,
+                        rated_speed INTEGER DEFAULT 0,
+                        tech_dt REAL DEFAULT 0,
+                        operational_dt REAL DEFAULT 0,
+                        utility_dt REAL DEFAULT 0,
+                        other_dt REAL DEFAULT 0,
+                        bottles_used INTEGER DEFAULT 0,
+                        sugar_std REAL DEFAULT 0,
+                        sugar_used REAL DEFAULT 0,
+                        co2_std REAL DEFAULT 0,
+                        co2_used REAL DEFAULT 0,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        created_by TEXT,
+                        modified_by TEXT,
+                        FOREIGN KEY (plant_id) REFERENCES plants(id),
+                        UNIQUE(plant_id, date)
+                    )
+                ''')
+                
+                # Admin table with multiple admins support
+                c.execute('''
+                    CREATE TABLE IF NOT EXISTS admins (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        username TEXT UNIQUE NOT NULL,
+                        password_hash TEXT NOT NULL,
+                        email TEXT,
+                        is_active BOOLEAN DEFAULT 1,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        last_login TIMESTAMP,
+                        modified_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                ''')
+                
+                # Login attempts tracking
+                c.execute('''
+                    CREATE TABLE IF NOT EXISTS login_attempts (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        username TEXT NOT NULL,
+                        ip_address TEXT,
+                        successful BOOLEAN,
+                        attempt_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                ''')
+                
+                # Audit log
+                c.execute('''
+                    CREATE TABLE IF NOT EXISTS audit_log (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_type TEXT,
+                        username TEXT,
+                        action TEXT,
+                        details TEXT,
+                        ip_address TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                ''')
+                
+                # KPI targets configuration
+                c.execute('''
+                    CREATE TABLE IF NOT EXISTS kpi_targets (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        plant_id INTEGER,
+                        target_type TEXT,
+                        target_value REAL,
+                        valid_from DATE,
+                        valid_to DATE,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        FOREIGN KEY (plant_id) REFERENCES plants(id)
+                    )
+                ''')
+                
+                # Insert default admin if not exists
+                c.execute("SELECT * FROM admins WHERE username = 'admin'")
+                if not c.fetchone():
+                    default_hash = generate_password_hash("hanadi")
+                    c.execute(
+                        "INSERT INTO admins (username, password_hash) VALUES (?, ?)",
+                        ('admin', default_hash)
+                    )
+                
+                # Add default plants
+                default_plants = ['AMP', 'BUP', 'DSP', 'GOP', 'MKP', 'NSP', 'SMP', 'THP']
+                default_password = "default123"
+                
+                for plant_name in default_plants:
+                    c.execute("SELECT id FROM plants WHERE name = ?", (plant_name,))
+                    if not c.fetchone():
+                        pwd_hash = generate_password_hash(default_password)
+                        c.execute(
+                            "INSERT INTO plants (name, password_hash) VALUES (?, ?)",
+                            (plant_name, pwd_hash)
+                        )
+                
+                conn.commit()
+                logger.info("Database initialized successfully")
+                
+        except Exception as e:
+            logger.error(f"Database initialization failed: {e}")
+            raise
+    
+    def log_audit(self, user_type: str, username: str, action: str, details: str = None):
+        """Log user actions for audit trail"""
+        try:
+            with self.get_connection() as conn:
+                c = conn.cursor()
+                c.execute('''
+                    INSERT INTO audit_log (user_type, username, action, details)
+                    VALUES (?, ?, ?, ?)
+                ''', (user_type, username, action, details))
+                conn.commit()
+        except Exception as e:
+            logger.error(f"Failed to log audit: {e}")
+    
+    def record_login_attempt(self, username: str, successful: bool, ip: str = None):
+        """Record login attempts for security monitoring"""
+        try:
+            with self.get_connection() as conn:
+                c = conn.cursor()
+                c.execute('''
+                    INSERT INTO login_attempts (username, ip_address, successful)
+                    VALUES (?, ?, ?)
+                ''', (username, ip, successful))
+                conn.commit()
+        except Exception as e:
+            logger.error(f"Failed to record login attempt: {e}")
+    
+    def check_login_lockout(self, username: str) -> bool:
+        """Check if user is locked out due to too many failed attempts"""
+        try:
+            with self.get_connection() as conn:
+                c = conn.cursor()
+                lockout_time = datetime.now() - timedelta(seconds=Config.LOCKOUT_TIME)
+                c.execute('''
+                    SELECT COUNT(*) FROM login_attempts
+                    WHERE username = ? AND successful = 0
+                    AND attempt_time > ?
+                ''', (username, lockout_time.isoformat()))
+                count = c.fetchone()[0]
+                return count >= Config.MAX_LOGIN_ATTEMPTS
+        except Exception as e:
+            logger.error(f"Failed to check login lockout: {e}")
+            return False
+
+# ------------------------------------------------------------
+# AUTHENTICATION MANAGER
+# ------------------------------------------------------------
+class AuthManager:
+    """Handles all authentication operations"""
+    
+    def __init__(self, db_manager: DatabaseManager):
+        self.db = db_manager
+    
+    def verify_admin(self, username: str, password: str, ip: str = None) -> bool:
+        """Verify admin credentials with lockout protection"""
+        if self.db.check_login_lockout(username):
+            logger.warning(f"Login lockout for admin {username}")
+            return False
+        
+        try:
+            with self.db.get_connection() as conn:
+                c = conn.cursor()
+                c.execute(
+                    "SELECT password_hash FROM admins WHERE username = ? AND is_active = 1",
+                    (username,)
+                )
+                row = c.fetchone()
+                
+                if row and check_password_hash(row[0], password):
+                    # Update last login
+                    c.execute(
+                        "UPDATE admins SET last_login = CURRENT_TIMESTAMP WHERE username = ?",
+                        (username,)
+                    )
+                    conn.commit()
+                    self.db.record_login_attempt(username, True, ip)
+                    self.db.log_audit('admin', username, 'LOGIN_SUCCESS')
+                    logger.info(f"Admin {username} logged in successfully")
+                    return True
+                else:
+                    self.db.record_login_attempt(username, False, ip)
+                    self.db.log_audit('admin', username, 'LOGIN_FAILED')
+                    logger.warning(f"Failed login attempt for admin {username}")
+                    return False
+                    
+        except Exception as e:
+            logger.error(f"Admin verification error: {e}")
+            return False
+    
+    def verify_plant(self, plant_name: str, password: str, ip: str = None) -> Tuple[Optional[int], bool]:
+        """Verify plant credentials"""
+        if self.db.check_login_lockout(plant_name):
+            logger.warning(f"Login lockout for plant {plant_name}")
+            return None, False
+        
+        try:
+            with self.db.get_connection() as conn:
+                c = conn.cursor()
+                c.execute(
+                    "SELECT id, password_hash FROM plants WHERE name = ? AND is_active = 1",
+                    (plant_name,)
+                )
+                row = c.fetchone()
+                
+                if row and check_password_hash(row[1], password):
+                    # Update last login
+                    c.execute(
+                        "UPDATE plants SET last_login = CURRENT_TIMESTAMP WHERE id = ?",
+                        (row[0],)
+                    )
+                    conn.commit()
+                    self.db.record_login_attempt(plant_name, True, ip)
+                    self.db.log_audit('plant', plant_name, 'LOGIN_SUCCESS')
+                    logger.info(f"Plant {plant_name} logged in successfully")
+                    return row[0], True
+                else:
+                    self.db.record_login_attempt(plant_name, False, ip)
+                    self.db.log_audit('plant', plant_name, 'LOGIN_FAILED')
+                    logger.warning(f"Failed login attempt for plant {plant_name}")
+                    return None, False
+                    
+        except Exception as e:
+            logger.error(f"Plant verification error: {e}")
+            return None, False
+    
+    def change_password(self, user_type: str, username: str, old_password: str, 
+                       new_password: str) -> Tuple[bool, str]:
+        """Change user password"""
+        try:
+            with self.db.get_connection() as conn:
+                c = conn.cursor()
+                
+                if user_type == 'admin':
+                    c.execute(
+                        "SELECT password_hash FROM admins WHERE username = ?",
+                        (username,)
+                    )
+                else:
+                    c.execute(
+                        "SELECT password_hash FROM plants WHERE name = ?",
+                        (username,)
+                    )
+                
+                row = c.fetchone()
+                if not row or not check_password_hash(row[0], old_password):
+                    return False, "Current password is incorrect"
+                
+                new_hash = generate_password_hash(new_password)
+                
+                if user_type == 'admin':
+                    c.execute(
+                        "UPDATE admins SET password_hash = ?, modified_at = CURRENT_TIMESTAMP WHERE username = ?",
+                        (new_hash, username)
+                    )
+                else:
+                    c.execute(
+                        "UPDATE plants SET password_hash = ?, modified_at = CURRENT_TIMESTAMP WHERE name = ?",
+                        (new_hash, username)
+                    )
+                
+                conn.commit()
+                self.db.log_audit(user_type, username, 'PASSWORD_CHANGE')
+                logger.info(f"Password changed for {user_type} {username}")
+                return True, "Password changed successfully"
+                
+        except Exception as e:
+            logger.error(f"Password change error: {e}")
+            return False, f"Error changing password: {str(e)}"
+
+# ------------------------------------------------------------
+# DATA VALIDATOR
+# ------------------------------------------------------------
+class DataValidator:
+    """Validates production data entries"""
+    
+    @staticmethod
+    def validate_daily_entry(data: Dict) -> Tuple[bool, List[str], List[str]]:
+        """Validate daily production data"""
+        errors = []
+        warnings = []
+        
+        # Required fields
+        required_fields = ['output', 'good', 'defective', 'actual_hr', 'planned_hr']
+        for field in required_fields:
+            if field not in data:
+                errors.append(f"Missing required field: {field}")
+        
+        if errors:
+            return False, errors, warnings
+        
+        # Validation rules
+        if data['good'] + data['defective'] > data['output']:
+            errors.append("Good + defective bottles cannot exceed total output")
+        
+        if data['actual_hr'] > data['planned_hr']:
+            warnings.append("Operating hours exceed planned hours")
+        
+        if data['actual_hr'] < 0 or data['planned_hr'] < 0:
+            errors.append("Hours cannot be negative")
+        
+        if data['rated_speed'] <= 0 and data['actual_hr'] > 0:
+            warnings.append("Rated speed should be positive when operating")
+        
+        # Material usage validation
+        if data.get('sugar_used', 0) > 0 and data.get('sugar_std', 0) == 0:
+            warnings.append("Sugar standard should be set when sugar is used")
+        
+        if data.get('co2_used', 0) > 0 and data.get('co2_std', 0) == 0:
+            warnings.append("CO2 standard should be set when CO2 is used")
+        
+        # Reasonable ranges
+        if data['actual_hr'] > 24:
+            warnings.append("Operating hours exceed 24 hours in a day")
+        
+        if data['output'] > 1000000:  # More than 1M bottles per day
+            warnings.append("Output seems unusually high (>1M bottles)")
+        
+        return len(errors) == 0, errors, warnings
+
+# ------------------------------------------------------------
+# KPI CALCULATOR
+# ------------------------------------------------------------
+class KPICalculator:
+    """Calculates various manufacturing KPIs"""
+    
+    @staticmethod
+    def safe_div(numerator: float, denominator: float, default: float = 0) -> float:
+        """Safe division with zero denominator"""
+        return numerator / denominator if denominator != 0 else default
+    
+    @classmethod
+    def calculate_oee(cls, df: pd.DataFrame) -> Dict:
+        """Calculate OEE and its components"""
+        if df.empty:
+            return {
+                'availability': 0,
+                'performance': 0,
+                'quality': 0,
+                'oee': 0,
+                'breakage': 0,
+                'total_output': 0,
+                'total_good': 0,
+                'total_actual_hr': 0,
+                'total_planned_hr': 0
+            }
+        
+        # Calculate ideal output
+        df['ideal_output'] = df['rated_speed'] * df['actual_hr']
+        
+        total_actual_hr = df['actual_hr'].sum()
+        total_planned_hr = df['planned_hr'].sum()
+        total_output = df['output'].sum()
+        total_ideal = df['ideal_output'].sum()
+        total_good = df['good'].sum()
+        
+        availability = cls.safe_div(total_actual_hr, total_planned_hr)
+        performance = cls.safe_div(total_output, total_ideal)
+        quality = cls.safe_div(total_good, total_output)
+        oee = availability * performance * quality
+        breakage = cls.safe_div(df['defective'].sum(), total_output)
+        
+        return {
+            'availability': availability,
+            'performance': performance,
+            'quality': quality,
+            'oee': oee,
+            'breakage': breakage,
+            'total_output': total_output,
+            'total_good': total_good,
+            'total_actual_hr': total_actual_hr,
+            'total_planned_hr': total_planned_hr
+        }
+    
+    @classmethod
+    def calculate_yields(cls, df: pd.DataFrame) -> Dict:
+        """Calculate material yields"""
+        return {
+            'sugar_yield': cls.safe_div(df['sugar_std'].sum(), df['sugar_used'].sum()),
+            'co2_yield': cls.safe_div(df['co2_std'].sum(), df['co2_used'].sum()),
+            'bottle_efficiency': cls.safe_div(df['output'].sum(), df['bottles_used'].sum())
+        }
+    
+    @classmethod
+    def calculate_downtime(cls, df: pd.DataFrame) -> Dict:
+        """Calculate downtime statistics"""
+        dt_columns = ['tech_dt', 'operational_dt', 'utility_dt', 'other_dt']
+        downtime = {}
+        
+        for col in dt_columns:
+            if col in df.columns:
+                downtime[Config.DT_CATEGORIES.get(col, col)] = df[col].sum()
+        
+        return downtime
+
+# ------------------------------------------------------------
+# SESSION STATE MANAGER
+# ------------------------------------------------------------
+class SessionManager:
+    """Manages Streamlit session state"""
+    
+    @staticmethod
+    def init_session():
+        """Initialize session state variables"""
+        defaults = {
+            'global_authenticated': False,
+            'role': None,
+            'username': None,
+            'user_id': None,
+            'login_time': None,
+            'targets': Config.DEFAULT_TARGETS.copy(),
+            'theme': 'light',
+            'notifications': [],
+            'filters': {}
+        }
+        
+        for key, value in defaults.items():
+            if key not in st.session_state:
+                st.session_state[key] = value
+    
+    @staticmethod
+    def check_session_timeout() -> bool:
+        """Check if session has timed out"""
+        if st.session_state.login_time:
+            elapsed = time.time() - st.session_state.login_time
+            if elapsed > Config.SESSION_TIMEOUT:
+                SessionManager.clear_session()
+                return True
+        return False
+    
+    @staticmethod
+    def clear_session():
+        """Clear session state on logout"""
+        st.session_state.role = None
+        st.session_state.username = None
+        st.session_state.user_id = None
+        st.session_state.login_time = None
+        st.session_state.notifications = []
+
+# ------------------------------------------------------------
+# UI COMPONENTS
+# ------------------------------------------------------------
+class UIComponents:
+    """Reusable UI components"""
+    
+    @staticmethod
+    def metric_card(title: str, value: str, delta: str = None, 
+                   help_text: str = None, color: str = None):
+        """Styled metric card"""
+        col1, col2, col3 = st.columns([1, 2, 1])
+        with col2:
+            st.markdown(f"""
+            <div style="
+                padding: 1rem;
+                border-radius: 0.5rem;
+                background-color: {'#f0f2f6' if color is None else color};
+                text-align: center;
+                box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+            ">
+                <h4 style="margin: 0; color: #666;">{title}</h4>
+                <h2 style="margin: 0.5rem 0; color: #333;">{value}</h2>
+                {f'<p style="margin: 0; color: {"green" if "+" in delta else "red"};">{delta}</p>' if delta else ''}
+                {f'<small style="color: #999;">{help_text}</small>' if help_text else ''}
+            </div>
+            """, unsafe_allow_html=True)
+    
+    @staticmethod
+    def notification_badge(message: str, type: str = 'info'):
+        """Display notification badge"""
+        colors = {
+            'info': '#e3f2fd',
+            'success': '#e8f5e8',
+            'warning': '#fff3e0',
+            'error': '#ffebee'
+        }
+        st.markdown(f"""
+        <div style="
+            padding: 0.5rem;
+            margin: 0.5rem 0;
+            border-radius: 0.25rem;
+            background-color: {colors.get(type, '#f5f5f5')};
+            border-left: 4px solid {'#2196f3' if type == 'info' else '#4caf50' if type == 'success' else '#ff9800' if type == 'warning' else '#f44336'};
+        ">
+            {message}
+        </div>
+        """, unsafe_allow_html=True)
+
+# ------------------------------------------------------------
+# MAIN APPLICATION
+# ------------------------------------------------------------
+def main():
+    """Main application entry point"""
+    
+    # Initialize
+    SessionManager.init_session()
+    db = DatabaseManager(Config.DB_PATH)
+    auth = AuthManager(db)
+    validator = DataValidator()
+    
+    # Page config (must be first Streamlit command)
+    st.set_page_config(
+        page_title="Hanadi Plant Performance",
+        page_icon="🏭",
+        layout="wide",
+        initial_sidebar_state="expanded"
+    )
+    
+    # Global authentication
+    if not st.session_state.global_authenticated:
+        show_global_login()
+        return
+    
+    # Check session timeout
+    if SessionManager.check_session_timeout():
+        st.warning("Session timed out. Please login again.")
+        st.rerun()
+    
+    # Main app layout
+    if st.session_state.role is None:
+        show_role_selection(auth)
+    else:
+        show_dashboard(db, validator)
+
+def show_global_login():
+    """Display global authentication screen"""
+    st.title("🏭 Hanadi Plant Performance System")
+    st.markdown("### 🔒 Secure Access Required")
+    
+    col1, col2, col3 = st.columns([1, 2, 1])
+    with col2:
+        with st.form("global_login"):
+            password = st.text_input("Global Access Password", type="password")
+            submitted = st.form_submit_button("Access System", use_container_width=True)
+            
+            if submitted:
+                if password.strip() == Config.GLOBAL_PASSWORD:
+                    st.session_state.global_authenticated = True
+                    st.session_state.login_time = time.time()
+                    st.rerun()
+                else:
+                    st.error("❌ Incorrect password")
+                    logger.warning("Failed global access attempt")
+
+def show_role_selection(auth: AuthManager):
+    """Display role selection and login"""
+    st.title("👥 Select Your Role")
+    
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        st.markdown("### 👑 Administrator")
+        with st.form("admin_login"):
+            admin_user = st.text_input("Username", value="admin")
+            admin_pw = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Login as Admin", use_container_width=True)
+            
+            if submitted:
+                if auth.verify_admin(admin_user, admin_pw):
+                    st.session_state.role = 'admin'
+                    st.session_state.username = admin_user
+                    st.session_state.login_time = time.time()
+                    st.rerun()
+                else:
+                    st.error("❌ Invalid credentials")
+    
+    with col2:
+        st.markdown("### 👷 Plant User")
+        plants_df = get_all_plants(db)
+        
+        if not plants_df.empty:
+            with st.form("plant_login"):
+                plant_name = st.selectbox("Select Plant", plants_df['name'].tolist())
+                plant_pw = st.text_input("Password", type="password")
+                submitted = st.form_submit_button("Login as Plant", use_container_width=True)
+                
+                if submitted:
+                    plant_id, valid = auth.verify_plant(plant_name, plant_pw)
+                    if valid:
+                        st.session_state.role = 'plant'
+                        st.session_state.username = plant_name
+                        st.session_state.user_id = plant_id
+                        st.session_state.login_time = time.time()
+                        st.rerun()
+                    else:
+                        st.error("❌ Invalid credentials")
+        else:
+            st.warning("No plants registered. Contact administrator.")
+
+@st.cache_data(ttl=300)  # Cache for 5 minutes
+def get_all_plants(db: DatabaseManager) -> pd.DataFrame:
+    """Get all active plants (cached)"""
+    with db.get_connection() as conn:
+        return pd.read_sql_query(
+            "SELECT id, name FROM plants WHERE is_active = 1 ORDER BY name",
+            conn
+        )
+
+def show_dashboard(db: DatabaseManager, validator: DataValidator):
+    """Main dashboard display"""
+    
+    # Sidebar with user info and navigation
+    with st.sidebar:
+        st.markdown(f"### 👤 Logged in as: {st.session_state.username}")
+        st.markdown(f"**Role:** {st.session_state.role.upper()}")
+        
+        if st.button("🚪 Logout", use_container_width=True):
+            SessionManager.clear_session()
+            st.cache_data.clear()
+            st.rerun()
+        
+        st.markdown("---")
+        
+        # Role-specific navigation
+        if st.session_state.role == 'admin':
+            show_admin_panel(db)
+        else:
+            show_plant_panel(db)
+    
+    # Main content area
+    if st.session_state.role == 'admin':
+        show_admin_dashboard(db, validator)
+    else:
+        show_plant_dashboard(db, validator)
+
+def show_admin_panel(db: DatabaseManager):
+    """Admin control panel in sidebar"""
+    st.markdown("### 👑 Admin Controls")
+    
+    with st.expander("➕ Add Plant", expanded=False):
+        new_plant = st.text_input("Plant Name").upper()
+        new_pw = st.text_input("Initial Password", type="password")
+        if st.button("Add Plant", use_container_width=True):
+            if new_plant and new_pw:
+                try:
+                    with db.get_connection() as conn:
+                        c = conn.cursor()
+                        pwd_hash = generate_password_hash(new_pw)
+                        c.execute(
+                            "INSERT INTO plants (name, password_hash) VALUES (?, ?)",
+                            (new_plant, pwd_hash)
+                        )
+                        conn.commit()
+                        db.log_audit('admin', st.session_state.username, 
+                                    'ADD_PLANT', f"Plant: {new_plant}")
+                        st.success(f"✅ Added {new_plant}")
+                        st.cache_data.clear()
+                        st.rerun()
+                except sqlite3.IntegrityError:
+                    st.error("❌ Plant name already exists")
+    
+    with st.expander("🔧 Manage Plants", expanded=False):
+        plants_df = get_all_plants(db)
+        if not plants_df.empty:
+            for _, plant in plants_df.iterrows():
+                col1, col2 = st.columns([3, 1])
+                with col1:
+                    st.write(plant['name'])
+                with col2:
+                    if st.button("🗑️", key=f"del_{plant['id']}"):
+                        with db.get_connection() as conn:
+                            c = conn.cursor()
+                            c.execute("UPDATE plants SET is_active = 0 WHERE id = ?", 
+                                    (plant['id'],))
+                            conn.commit()
+                            db.log_audit('admin', st.session_state.username,
+                                        'DEACTIVATE_PLANT', f"Plant ID: {plant['id']}")
+                            st.cache_data.clear()
+                            st.rerun()
+    
+    with st.expander("🔐 Change Password", expanded=False):
+        old_pw = st.text_input("Current Password", type="password", key="old_admin")
+        new_pw = st.text_input("New Password", type="password", key="new_admin")
+        confirm_pw = st.text_input("Confirm", type="password", key="confirm_admin")
+        
+        if st.button("Update Password", use_container_width=True):
+            if new_pw == confirm_pw:
+                success, msg = auth.change_password(
+                    'admin', st.session_state.username, old_pw, new_pw
+                )
+                if success:
+                    st.success(msg)
+                else:
+                    st.error(msg)
+            else:
+                st.error("New passwords don't match")
+
+def show_plant_panel(db: DatabaseManager):
+    """Plant user panel in sidebar"""
+    st.markdown("### 🔧 Plant Controls")
+    
+    with st.expander("🔐 Change Password", expanded=False):
+        old_pw = st.text_input("Current Password", type="password")
+        new_pw = st.text_input("New Password", type="password")
+        confirm_pw = st.text_input("Confirm", type="password")
+        
+        if st.button("Update Password", use_container_width=True):
+            if new_pw == confirm_pw:
+                success, msg = auth.change_password(
+                    'plant', st.session_state.username, old_pw, new_pw
+                )
+                if success:
+                    st.success(msg)
+                else:
+                    st.error(msg)
+            else:
+                st.error("New passwords don't match")
+    
+    # Quick stats
+    st.markdown("### 📊 Quick Stats")
+    with db.get_connection() as conn:
+        df = pd.read_sql_query(
+            """
+            SELECT COUNT(*) as entries, 
+                   MAX(date) as last_entry,
+                   SUM(output) as total_output
+            FROM daily_data 
+            WHERE plant_id = ?
+            """,
+            conn,
+            params=(st.session_state.user_id,)
+        )
+        if not df.empty:
+            st.metric("Total Entries", df['entries'].iloc[0])
+            st.metric("Last Entry", df['last_entry'].iloc[0] if df['last_entry'].iloc[0] else "None")
+            st.metric("Total Output", f"{df['total_output'].iloc[0]:,.0f}")
+
+def show_admin_dashboard(db: DatabaseManager, validator: DataValidator):
+    """Admin dashboard with all plants"""
+    st.title("🏭 Plant Performance Dashboard")
+    
+    # Date range selector
+    col1, col2, col3 = st.columns([2, 2, 1])
+    with col1:
+        start_date = st.date_input("Start Date", date.today() - timedelta(days=30))
+    with col2:
+        end_date = st.date_input("End Date", date.today())
+    with col3:
+        plant_filter = st.selectbox(
+            "Plant",
+            ["All"] + get_all_plants(db)['name'].tolist()
+        )
+    
+    # Load data
+    query = """
+        SELECT d.*, p.name as plant_name
+        FROM daily_data d
+        JOIN plants p ON d.plant_id = p.id
+        WHERE d.date BETWEEN ? AND ?
+    """
+    params = [start_date.isoformat(), end_date.isoformat()]
+    
+    if plant_filter != "All":
+        query += " AND p.name = ?"
+        params.append(plant_filter)
+    
+    with db.get_connection() as conn:
+        df = pd.read_sql_query(query, conn, params=params)
+    
+    if df.empty:
+        st.warning("No data available for selected period")
+        return
+    
+    # Calculate KPIs
+    kpi_calc = KPICalculator()
+    oee_results = kpi_calc.calculate_oee(df)
+    yields = kpi_calc.calculate_yields(df)
+    downtime = kpi_calc.calculate_downtime(df)
+    
+    # Display KPIs
+    st.markdown("### 📊 Key Performance Indicators")
+    col1, col2, col3, col4 = st.columns(4)
+    
+    with col1:
+        UIComponents.metric_card(
+            "OEE",
+            f"{oee_results['oee']:.1%}",
+            f"{oee_results['oee'] - st.session_state.targets['oee']:+.1%}",
+            "Overall Equipment Effectiveness"
+        )
+    with col2:
+        UIComponents.metric_card(
+            "Availability",
+            f"{oee_results['availability']:.1%}",
+            f"{oee_results['availability'] - st.session_state.targets['availability']:+.1%}",
+            "Uptime / Planned Time"
+        )
+    with col3:
+        UIComponents.metric_card(
+            "Performance",
+            f"{oee_results['performance']:.1%}",
+            f"{oee_results['performance'] - st.session_state.targets['performance']:+.1%}",
+            "Actual / Ideal Output"
+        )
+    with col4:
+        UIComponents.metric_card(
+            "Quality",
+            f"{oee_results['quality']:.1%}",
+            f"{oee_results['quality'] - st.session_state.targets['quality']:+.1%}",
+            "Good / Total Output"
+        )
+    
+    # Tabs for detailed views
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+        "📈 Trends", "🏭 Plant Comparison", "⏱️ Downtime", 
+        "📦 Materials", "📋 Data Export"
+    ])
+    
+    with tab1:
+        show_trends(df)
+    
+    with tab2:
+        show_plant_comparison(df)
+    
+    with tab3:
+        show_downtime_analysis(downtime, df)
+    
+    with tab4:
+        show_materials_analysis(df, yields)
+    
+    with tab5:
+        show_data_export(df)
+
+def show_plant_dashboard(db: DatabaseManager, validator: DataValidator):
+    """Plant user dashboard"""
+    st.title(f"🏭 {st.session_state.username} - Production Dashboard")
+    
+    # Data entry form
+    with st.expander("📝 New Daily Entry", expanded=True):
+        show_data_entry_form(db, validator)
+    
+    # Recent data and KPIs
+    with db.get_connection() as conn:
+        df = pd.read_sql_query(
+            """
+            SELECT * FROM daily_data 
+            WHERE plant_id = ? 
+            ORDER BY date DESC 
+            LIMIT 30
+            """,
+            conn,
+            params=(st.session_state.user_id,)
+        )
+    
+    if not df.empty:
+        df['date'] = pd.to_datetime(df['date'])
+        
+        # Calculate KPIs
+        kpi_calc = KPICalculator()
+        oee_results = kpi_calc.calculate_oee(df)
+        
+        st.markdown("### 📊 Your Performance")
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric("OEE", f"{oee_results['oee']:.1%}")
+        col2.metric("Availability", f"{oee_results['availability']:.1%}")
+        col3.metric("Performance", f"{oee_results['performance']:.1%}")
+        col4.metric("Quality", f"{oee_results['quality']:.1%}")
+        
+        # Recent entries
+        st.markdown("### 📋 Recent Entries")
+        display_cols = ['date', 'output', 'good', 'defective', 'actual_hr', 'planned_hr']
+        st.dataframe(
+            df[display_cols].head(10),
+            use_container_width=True,
+            hide_index=True
+        )
+        
+        # Quick chart
+        fig = px.line(
+            df.sort_values('date'),
+            x='date',
+            y='output',
+            title='Daily Output Trend'
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+def show_data_entry_form(db: DatabaseManager, validator: DataValidator):
+    """Data entry form for plant users"""
+    
+    # Get last entry date for default
+    with db.get_connection() as conn:
+        c = conn.cursor()
+        c.execute(
+            "SELECT MAX(date) FROM daily_data WHERE plant_id = ?",
+            (st.session_state.user_id,)
+        )
+        last_date = c.fetchone()[0]
+    
+    default_date = date.today()
+    if last_date:
+        last_date = datetime.strptime(last_date, Config.DATE_FORMAT).date()
+        default_date = max(last_date + timedelta(days=1), date.today())
+    
+    with st.form("daily_entry"):
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            entry_date = st.date_input("Date", value=default_date)
+            output = st.number_input("Total Output (bottles)", min_value=0, step=100)
+            good = st.number_input("Good Bottles", min_value=0, step=100)
+            defective = st.number_input("Defective Bottles", min_value=0, step=100)
+            bottles_used = st.number_input("Bottles Used", min_value=0, step=100)
+        
+        with col2:
+            actual_hr = st.number_input("Operating Hours", min_value=0.0, step=0.5, max_value=24.0)
+            planned_hr = st.number_input("Planned Hours", min_value=0.0, step=0.5, max_value=24.0)
+            rated_speed = st.number_input("Rated Speed (bottles/hr)", min_value=0, step=10)
+            
+            st.markdown("#### Downtime (hours)")
+            tech_dt = st.number_input("Technical", min_value=0.0, step=0.5)
+            operational_dt = st.number_input("Operational", min_value=0.0, step=0.5)
+            utility_dt = st.number_input("Utility", min_value=0.0, step=0.5)
+            other_dt = st.number_input("Other", min_value=0.0, step=0.5)
+        
+        st.markdown("#### Materials (optional)")
+        col3, col4 = st.columns(2)
+        with col3:
+            sugar_std = st.number_input("Sugar Standard (kg)", min_value=0.0, step=0.1)
+            sugar_used = st.number_input("Sugar Used (kg)", min_value=0.0, step=0.1)
+        with col4:
+            co2_std = st.number_input("CO2 Standard (kg)", min_value=0.0, step=0.1)
+            co2_used = st.number_input("CO2 Used (kg)", min_value=0.0, step=0.1)
+        
+        submitted = st.form_submit_button("Save Entry", use_container_width=True)
+        
+        if submitted:
+            # Prepare data
+            data = {
+                'output': output,
+                'good': good,
+                'defective': defective,
+                'actual_hr': actual_hr,
+                'planned_hr': planned_hr,
+                'rated_speed': rated_speed,
+                'tech_dt': tech_dt,
+                'operational_dt': operational_dt,
+                'utility_dt': utility_dt,
+                'other_dt': other_dt,
+                'bottles_used': bottles_used,
+                'sugar_std': sugar_std,
+                'sugar_used': sugar_used,
+                'co2_std': co2_std,
+                'co2_used': co2_used
+            }
+            
+            # Validate
+            valid, errors, warnings = validator.validate_daily_entry(data)
+            
+            if warnings:
+                for w in warnings:
+                    st.warning(w)
+            
+            if valid:
+                try:
+                    with db.get_connection() as conn:
+                        c = conn.cursor()
+                        c.execute('''
+                            INSERT INTO daily_data (
+                                plant_id, date, output, good, defective,
+                                actual_hr, planned_hr, rated_speed,
+                                tech_dt, operational_dt, utility_dt, other_dt,
+                                bottles_used, sugar_std, sugar_used,
+                                co2_std, co2_used, created_by
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(plant_id, date) DO UPDATE SET
+                                output = excluded.output,
+                                good = excluded.good,
+                                defective = excluded.defective,
+                                actual_hr = excluded.actual_hr,
+                                planned_hr = excluded.planned_hr,
+                                rated_speed = excluded.rated_speed,
+                                tech_dt = excluded.tech_dt,
+                                operational_dt = excluded.operational_dt,
+                                utility_dt = excluded.utility_dt,
+                                other_dt = excluded.other_dt,
+                                bottles_used = excluded.bottles_used,
+                                sugar_std = excluded.sugar_std,
+                                sugar_used = excluded.sugar_used,
+                                co2_std = excluded.co2_std,
+                                co2_used = excluded.co2_used,
+                                updated_at = CURRENT_TIMESTAMP,
+                                modified_by = ?
+                        ''', (
+                            st.session_state.user_id, entry_date.isoformat(),
+                            output, good, defective, actual_hr, planned_hr, rated_speed,
+                            tech_dt, operational_dt, utility_dt, other_dt,
+                            bottles_used, sugar_std, sugar_used,
+                            co2_std, co2_used, st.session_state.username,
+                            st.session_state.username
+                        ))
+                        conn.commit()
+                        
+                        db.log_audit(
+                            'plant', st.session_state.username,
+                            'DATA_ENTRY', f"Date: {entry_date}"
+                        )
+                        
+                        st.success("✅ Entry saved successfully!")
+                        st.balloons()
+                        st.rerun()
+                        
+                except Exception as e:
+                    st.error(f"❌ Error saving data: {str(e)}")
+                    logger.error(f"Data entry error: {e}")
+            else:
+                for e in errors:
+                    st.error(f"❌ {e}")
+
+def show_trends(df: pd.DataFrame):
+    """Display trend analysis"""
+    st.subheader("Performance Trends")
+    
+    metric = st.selectbox(
+        "Select Metric",
+        ['output', 'availability', 'performance', 'quality', 'oee']
+    )
+    
+    if metric == 'output':
+        daily = df.groupby('date')['output'].sum().reset_index()
+        y_label = 'Total Output'
+    else:
+        kpi_calc = KPICalculator()
+        daily = df.groupby('date').apply(
+            lambda x: kpi_calc.calculate_oee(x)[metric]
+        ).reset_index(name=metric)
+        y_label = metric.title()
+    
+    fig = px.line(
+        daily,
+        x='date',
+        y=daily.columns[1],
+        title=f'{y_label} Trend',
+        markers=True
+    )
+    fig.update_layout(yaxis_title=y_label)
+    st.plotly_chart(fig, use_container_width=True)
+    
+    # Rolling average
+    window = st.slider("Rolling Average Window (days)", 3, 30, 7)
+    daily['rolling_avg'] = daily[daily.columns[1]].rolling(window=window).mean()
+    
+    fig2 = px.line(
+        daily,
+        x='date',
+        y=[daily.columns[1], 'rolling_avg'],
+        title=f'{y_label} with {window}-Day Rolling Average'
+    )
+    st.plotly_chart(fig2, use_container_width=True)
+
+def show_plant_comparison(df: pd.DataFrame):
+    """Compare plants side by side"""
+    st.subheader("Plant Comparison")
+    
+    # Group by plant
+    kpi_calc = KPICalculator()
+    plant_stats = []
+    
+    for plant in df['plant_name'].unique():
+        plant_df = df[df['plant_name'] == plant]
+        oee = kpi_calc.calculate_oee(plant_df)
+        plant_stats.append({
+            'Plant': plant,
+            'OEE': oee['oee'],
+            'Availability': oee['availability'],
+            'Performance': oee['performance'],
+            'Quality': oee['quality'],
+            'Output': oee['total_output']
+        })
+    
+    comparison_df = pd.DataFrame(plant_stats)
+    
+    # Select metric to display
+    metric = st.selectbox(
+        "Compare by",
+        ['OEE', 'Availability', 'Performance', 'Quality', 'Output']
+    )
+    
+    fig = px.bar(
+        comparison_df.sort_values(metric, ascending=False),
+        x='Plant',
+        y=metric,
+        color=metric,
+        color_continuous_scale='RdYlGn',
+        title=f'Plant Comparison - {metric}'
+    )
+    st.plotly_chart(fig, use_container_width=True)
+    
+    # Show data table
+    with st.expander("View Comparison Data"):
+        st.dataframe(
+            comparison_df.style.format({
+                'OEE': '{:.1%}',
+                'Availability': '{:.1%}',
+                'Performance': '{:.1%}',
+                'Quality': '{:.1%}',
+                'Output': '{:,.0f}'
+            }),
+            use_container_width=True,
+            hide_index=True
+        )
+
+def show_downtime_analysis(downtime: Dict, df: pd.DataFrame):
+    """Detailed downtime analysis"""
+    st.subheader("Downtime Analysis")
+    
+    if downtime and sum(downtime.values()) > 0:
+        # Pareto chart
+        pareto_df = pd.DataFrame(
+            list(downtime.items()), 
+            columns=['Category', 'Hours']
+        ).sort_values('Hours', ascending=False)
+        
+        pareto_df['Cumulative %'] = (
+            pareto_df['Hours'].cumsum() / pareto_df['Hours'].sum() * 100
+        )
+        
+        fig = go.Figure()
+        fig.add_trace(go.Bar(
+            x=pareto_df['Category'],
+            y=pareto_df['Hours'],
+            name='Downtime',
+            marker_color='#e74c3c',
+            text=pareto_df['Hours'].round(1),
+            textposition='outside'
+        ))
+        fig.add_trace(go.Scatter(
+            x=pareto_df['Category'],
+            y=pareto_df['Cumulative %'],
+            name='Cumulative %',
+            yaxis='y2',
+            mode='lines+markers',
+            line=dict(color='#2c3e50', width=3)
+        ))
+        fig.update_layout(
+            yaxis=dict(title='Hours'),
+            yaxis2=dict(title='Cumulative %', overlaying='y', side='right', range=[0, 100]),
+            height=500
+        )
+        st.plotly_chart(fig, use_container_width=True)
+        
+        # Downtime trend
+        st.subheader("Downtime Trend")
+        dt_cols = ['tech_dt', 'operational_dt', 'utility_dt', 'other_dt']
+        dt_trend = df.groupby('date')[dt_cols].sum().reset_index()
+        
+        fig2 = px.area(
+            dt_trend,
+            x='date',
+            y=dt_cols,
+            title='Downtime Composition Over Time',
+            labels={'value': 'Hours', 'variable': 'Type'}
+        )
+        st.plotly_chart(fig2, use_container_width=True)
+        
+    else:
+        st.info("No downtime data available for selected period")
+
+def show_materials_analysis(df: pd.DataFrame, yields: Dict):
+    """Materials usage analysis"""
+    st.subheader("Materials Analysis")
+    
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Sugar Yield", f"{yields['sugar_yield']:.1%}" if yields['sugar_yield'] else "N/A")
+    col2.metric("CO2 Yield", f"{yields['co2_yield']:.1%}" if yields['co2_yield'] else "N/A")
+    col3.metric("Bottle Efficiency", f"{yields['bottle_efficiency']:.1%}" if yields['bottle_efficiency'] else "N/A")
+    
+    # Material usage trends
+    material = st.selectbox("Select Material", ['sugar', 'co2'])
+    
+    if material == 'sugar':
+        df['sugar_efficiency'] = df.apply(
+            lambda x: x['sugar_std'] / x['sugar_used'] if x['sugar_used'] > 0 else None,
+            axis=1
+        )
+        fig = px.line(
+            df.dropna(subset=['sugar_efficiency']),
+            x='date',
+            y='sugar_efficiency',
+            title='Sugar Efficiency Trend'
+        )
+    else:
+        df['co2_efficiency'] = df.apply(
+            lambda x: x['co2_std'] / x['co2_used'] if x['co2_used'] > 0 else None,
+            axis=1
+        )
+        fig = px.line(
+            df.dropna(subset=['co2_efficiency']),
+            x='date',
+            y='co2_efficiency',
+            title='CO2 Efficiency Trend'
+        )
+    
+    st.plotly_chart(fig, use_container_width=True)
+
+def show_data_export(df: pd.DataFrame):
+    """Data export functionality"""
+    st.subheader("Export Data")
+    
+    # Data quality checks
+    st.markdown("### Data Quality")
+    
+    missing = df.isnull().sum()
+    if missing.sum() > 0:
+        st.warning("Missing values detected:")
+        st.dataframe(missing[missing > 0].reset_index())
+    else:
+        st.success("No missing values")
+    
+    # Export options
+    col1, col2 = st.columns(2)
+    with col1:
+        file_format = st.selectbox("Export Format", ['CSV', 'Excel', 'JSON'])
+    with col2:
+        include_calculations = st.checkbox("Include KPI calculations", value=True)
+    
+    # Prepare export data
+    export_df = df.copy()
+    if include_calculations:
+        kpi_calc = KPICalculator()
+        oee_results = kpi_calc.calculate_oee(df)
+        for key, value in oee_results.items():
+            if key not in export_df.columns and isinstance(value, (int, float)):
+                export_df[f'total_{key}'] = value
+    
+    # Export button
+    if file_format == 'CSV':
+        csv = export_df.to_csv(index=False).encode('utf-8')
+        st.download_button(
+            "📥 Download CSV",
+            csv,
+            f"export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+            "text/csv",
+            use_container_width=True
+        )
+    elif file_format == 'Excel':
+        # For Excel, we'd need to use BytesIO
+        st.info("Excel export requires additional setup")
+    else:  # JSON
+        json_str = export_df.to_json(orient='records', date_format='iso')
+        st.download_button(
+            "📥 Download JSON",
+            json_str,
+            f"export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
+            "application/json",
+            use_container_width=True
+        )
+    
+    # Preview
+    with st.expander("Preview Export Data"):
+        st.dataframe(export_df.head(10), use_container_width=True)
+
+# ------------------------------------------------------------
+# ENTRY POINT
+# ------------------------------------------------------------
+if __name__ == "__main__":
+    main()
